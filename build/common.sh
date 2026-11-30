@@ -249,6 +249,21 @@ if [ -n "${*}" ]; then
 fi
 
 case "${SELF}" in
+base|core|kernel|makedist|packages|pkgbase|plugins|ports)
+	# explicit support
+	;;
+clean|info|make.conf|print)
+	# implicit support
+	;;
+*)
+	if [ -n "${RECIPE}" ]; then
+		echo ">>> Step '${SELF}' does not support RECIPE." >&2
+		exit 1
+	fi
+	;;
+esac
+
+case "${SELF}" in
 clean|confirm|fingerprint|info|list|make\.conf|print)
 	;;
 *)
@@ -455,6 +470,148 @@ git_tag()
 	echo ">>> ${1} matches tag ${POOL}"
 
 	export REPO_TAG=${POOL}
+}
+
+git_recipe()
+{
+	BASEDIR=${1}
+	GITREPO=${2}
+	DIGEST=${3}
+
+	echo ">>> Using ${RECIPE} ${GITREPO} recipe" >&2
+
+	case ${GITREPO} in
+	core)
+		GITDIR=${COREDIR}
+		GITTAG=${CORETAG}
+		GITMOD=${COREMOD}
+		;;
+	plugins)
+		GITDIR=${PLUGINSDIR}
+		GITTAG=${PLUGINSTAG}
+		GITMOD=${PLUGINSMOD}
+		;;
+	ports)
+		GITDIR=${PORTSDIR}
+		GITTAG=${PORTSTAG}
+		GITMOD=${PORTSMOD}
+		;;
+	src)
+		GITDIR=${SRCDIR}
+		GITTAG=${SRCTAG}
+		GITMOD=
+		;;
+	*)
+		echo ">>> Recipies do not support ${GITREPO}" >&2
+		exit 1
+		;;
+	esac
+
+	if [ -n "${DIGEST}" ]; then
+		verify_recipe
+	fi
+
+	git_reset ${BASEDIR}${GITDIR} ${GITTAG}
+
+	if [ -n "${GITMOD}" ]; then
+		: > ${BASEDIR}/mbox
+
+		for MOD in ${GITMOD}; do
+			if [ -f ${RECIPEDIR}/${MOD} ]; then
+				cat  ${RECIPEDIR}/${MOD} >> ${BASEDIR}/mbox
+			else
+				git -C ${BASEDIR}${GITDIR} format-patch -1 \
+				    --stdout ${MOD} >> ${BASEDIR}/mbox
+			fi
+		done
+
+		GIT_COMMITTER_NAME="${PRODUCT_NAME} Tools" \
+		    GIT_COMMITTER_EMAIL="${PRODUCT_EMAIL}" \
+		    git -C ${BASEDIR}${GITDIR} am --no-3way \
+		    --committer-date-is-author-date ${BASEDIR}/mbox
+	fi
+
+	REPO_HASH=$(git -C ${BASEDIR}${GITDIR} rev-parse --short=9 HEAD)
+	REPO_TREE=$(git -C ${BASEDIR}${GITDIR} write-tree)
+
+	export REPO_HASH REPO_TREE
+
+	if [ -n "${DIGEST}" ]; then
+		verify_git ${DIGEST}
+	fi
+}
+
+hash_recipe()
+{
+	# the configuration digest is to make sure that
+	# related config variables such as CORESUF are
+	# not modified after makedist was run which means
+	# the recipe is complete and immutable from the
+	# git commit point of view
+	cat ${RECIPEDIR}/${RECIPE}.conf | sha256 -q
+}
+
+verify_recipe()
+{
+	DIST=${RECIPEDIR}/${RECIPE}.dist
+
+	if [ ! -f ${DIST} ]; then
+		echo ">>> Missing ${DIST}" >&2
+		exit 1
+	fi
+
+	REF=$(sed -n "s/^CONFDIGEST=//p" ${DIST})
+
+	if [ -z "${REF}" ]; then
+		echo ">>> Missing CONFDIGEST" >&2
+		exit 1
+	fi
+
+	if [ "${REF}" != "$(hash_recipe)" ]; then
+		echo ">>> Mismatching CONFDIGEST" >&2
+		exit 1
+	fi
+}
+
+verify_git()
+{
+	DIST=${RECIPEDIR}/${RECIPE}.dist
+
+	REF=$(sed -n "s/^${DIGEST}=//p" ${DIST})
+
+	if [ -z "${REF}" ]; then
+		echo ">>> Missing ${DIGEST}" >&2
+		exit 1
+	fi
+
+	if [ "${REF}" != "${REPO_HASH}:${REPO_TREE}" ]; then
+		echo ">>> Mismatching ${DIGEST}" >&2
+		exit 1
+	fi
+}
+
+load_config()
+{
+	if [ -n "${RECIPE}" ]; then
+		echo ">>> Using ${RECIPE} ${2} recipe" >&2
+		verify_recipe
+		if ! git -C "${1}" cat-file -e "${TOOLSTAG}^{tree}" 2>/dev/null; then
+			echo ">>> TOOLSTAG=${TOOLSTAG} was not found" >&2
+			exit 1
+		fi
+		if git -C ${1} cat-file -e ${TOOLSTAG}:./${2} 2> /dev/null; then
+			git -C ${1} show ${TOOLSTAG}:./${2}
+		else
+			echo ">>> TOOLSTAG=${TOOLSTAG} ${2} not found, continuing" >&2
+		fi
+	else
+		if [ -f ${1}/${2} ]; then
+			# can use uncommitted changes here
+			cat ${1}/${2}
+		else
+			echo ">>> Config ${2} not found, continuing" >&2
+		fi
+	fi
 }
 
 setup_clone()
@@ -1014,6 +1171,11 @@ bundle_packages()
 	# push packages to home location
 	cp ${BASEDIR}${PACKAGESDIR}/All/* ${BASEDIR}${PACKAGESDIR}-new/All
 
+	for DIR in ${BASEDIR}${PACKAGESDIR}/.Build \
+	    ${BASEDIR}${PACKAGESDIR}/.Run; do
+		[ -d ${DIR} ] && cp -R ${DIR} ${BASEDIR}${PACKAGESDIR}-new/
+	done
+
 	SIGNARGS=
 
 	if [ -n "$(${PRODUCT_SIGNCHK})" ]; then
@@ -1234,6 +1396,16 @@ ${SRCDIR}/.git
 
 list_config()
 {
+	local LIST_ENV=${1}
+	shift
+
+	if [ -n "${LIST_ENV}" ]; then
+		for LIST_ORIGIN in ${LIST_ENV}; do
+			echo ${LIST_ORIGIN}
+		done
+		return
+	fi
+
 	cat ${@} | while read LIST_ORIGIN LIST_IGNORE; do
 		eval LIST_ORIGIN=${LIST_ORIGIN}
 		if [ "$(echo ${LIST_ORIGIN} | colrm 2)" = "#" ]; then
@@ -1255,15 +1427,6 @@ list_config()
 list_packages()
 {
 	local LIST_MATCH=1
-	local LIST_ENV=${1}
-	shift
 
-	if [ -n "${LIST_ENV}" ]; then
-		for LIST_ORIGIN in ${LIST_ENV}; do
-			echo ${LIST_ORIGIN}
-		done
-		return
-	fi
-
-	list_config ${@}
+	list_config "${@}"
 }

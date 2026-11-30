@@ -57,13 +57,13 @@ if check_packages ${SELF} ${OARGS}; then
 	exit 0
 fi
 
-PORTSLIST=$(list_packages "${PORTSLIST}" ${CONFIGDIR}/ports.conf)
-AUXLIST=$(list_packages "${AUXLIST}" ${CONFIGDIR}/aux.conf)
-
 git_branch ${PORTSDIR} ${PORTSBRANCH} PORTSBRANCH
 git_branch ${SRCDIR} ${SRCBRANCH} SRCBRANCH
 
 setup_stage ${STAGEDIR} etc
+
+load_config ${CONFIGDIR} ports.conf > ${STAGEDIR}/ports.conf
+PORTSLIST=$(list_packages "${PORTSLIST}" ${STAGEDIR}/ports.conf)
 
 sh ./make.conf.sh > ${STAGEDIR}/etc/make.conf
 
@@ -111,17 +111,30 @@ setup_chroot ${STAGEDIR}
 git_switch ${STAGEDIR}${PORTSDIR} ${PORTSBRANCH}
 git_switch ${STAGEDIR}${SRCDIR} ${SRCBRANCH}
 
+if [ -n "${RECIPE}" ]; then
+	git_recipe ${STAGEDIR} ports PORTSDIGEST
+	git_recipe ${STAGEDIR} src SRCDIGEST
+fi
+
 if extract_packages ${STAGEDIR}; then
 	AUXSET=$(find_set aux)
 	if [ -f "${AUXSET}" ]; then
-		tar -C ${STAGEDIR}${PACKAGESDIR} -xpf ${AUXSET} ./All
+		mkdir -p ${STAGEDIR}${PACKAGESDIR}/Aux ${STAGEDIR}${PACKAGESDIR}/.Build
+		tar -C ${STAGEDIR}${PACKAGESDIR}/Aux -xpf ${AUXSET} ./All
+		for FILE in $(find ${STAGEDIR}${PACKAGESDIR}/Aux/All -name "*.pkg"); do
+			mv ${FILE} ${STAGEDIR}${PACKAGESDIR}/All
+			touch ${STAGEDIR}${PACKAGESDIR}/.Build/$(basename ${FILE%-[0-9]*})
+		done
+		rm -r ${STAGEDIR}${PACKAGESDIR}/Aux
 	fi
 
 	if [ ${DEPEND} = "yes" ]; then
 		ARGS="${ARGS} ${PRODUCT_CORES} ${PRODUCT_PLUGINS}"
 		DEPS="${DEPS} plugins core"
 	fi
+
 	remove_packages ${STAGEDIR} ${ARGS}
+
 	if [ ${PRUNE} = "yes" ]; then
 		prune_packages ${STAGEDIR}
 	fi
@@ -143,9 +156,11 @@ echo "ECHO_MSG=echotime" >> ${STAGEDIR}/etc/make.conf
 # block SIGINT to allow for collecting port progress (use with care)
 trap : 2
 
-${ENV_FILTER} chroot ${STAGEDIR} /bin/sh -s << EOF || true
+RET=
+
+${ENV_FILTER} chroot ${STAGEDIR} /bin/sh -s << EOF || RET=${?}
 # create a caching mirror for all temporary package dependencies
-mkdir -p ${PACKAGESDIR}-cache
+mkdir -p ${PACKAGESDIR}-cache ${PACKAGESDIR}/.Build ${PACKAGESDIR}/.Run
 cp -R ${PACKAGESDIR}/All ${PACKAGESDIR}-cache/All
 
 echo "${PORTSLIST}
@@ -231,7 +246,7 @@ UNAME_r=\$(freebsd-version)
 		pkg create -no ${PACKAGESDIR}-cache/All \${PKGNAME}
 	done
 
-	(echo "${PORTSLIST}"; echo "${AUXLIST}") | while read PORT_DEPENDS; do
+	echo "${PORTSLIST}" | while read PORT_DEPENDS; do
 		PORT_DEPENDS=\${PORT_DEPENDS%%@*}
 		if [ "\$(echo "\${PORT_DEPENDS}" | grep -c "\.\.\/")" != "0" ]; then
 			# normalize the port origin here so it matches below
@@ -244,17 +259,29 @@ UNAME_r=\$(freebsd-version)
 		fi
 	done
 
-	pkg autoremove -y
+	BUILDDEPS=\$(pkg autoremove -qn)
 
-	for PKGNAME in \$(pkg query %n); do
+	for PKGID in \$(pkg query '%n-%v'); do
+		PKGNAME=\${PKGID%-[0-9]*}
 		OLD=\$(find ${PACKAGESDIR}/All -name "\${PKGNAME}-[0-9]*.pkg")
 		if [ -n "\${OLD}" ]; then
+			if [ ! -f "${PACKAGESDIR}/All/\${PKGID}.pkg" ]; then
+				echo ">>> Package inconsistency! old: \$(basename \${OLD%.pkg}) new: \${PKGID}"
+				echo ">>> Remove package '\${PKGNAME}' and rerun the build or fix current branch."
+				exit 11
+			fi
+
 			# already found
 			continue
 		fi
-		NEW=\$(find ${PACKAGESDIR}-cache/All -name "\${PKGNAME}-[0-9]*.pkg")
-		echo ">>> Saving runtime package: \${PKGNAME}"
-		cp \${NEW} ${PACKAGESDIR}/All
+
+		cp ${PACKAGESDIR}-cache/All/\${PKGID}.pkg ${PACKAGESDIR}/All
+
+		if echo "\${BUILDDEPS}" | grep -Fxq "\${PKGID}"; then
+			touch ${PACKAGESDIR}/.Build/\${PKGNAME}
+		else
+			touch ${PACKAGESDIR}/.Run/\${PKGNAME}
+		fi
 	done
 
 	make -C ${PORTSDIR}/\${PORT} clean \${MAKE_ARGS}
@@ -263,5 +290,11 @@ EOF
 
 # unblock SIGINT
 trap - 2
+
+# XXX maybe rather use .pkg-err inspection
+if [ "${RET}" = "11" ]; then
+	# stop bundling on this particular edge case
+	exit 1
+fi
 
 bundle_packages ${STAGEDIR} ${SELF} ${DEPS}
