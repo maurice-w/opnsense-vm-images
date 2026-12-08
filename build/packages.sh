@@ -46,25 +46,6 @@ remove_packages ${STAGEDIR} ${@}
 # "packages" target in which case the only thing that needs to be
 # done is stripping the auxiliary packages that are only needed for
 # the build and further testing.
-
-for PKG in $(cd ${STAGEDIR}; find .${PACKAGESDIR}/All -type f); do
-	PKGNAME=$(basename ${PKG%-[0-9]*})
-
-	# only treat build dependencies as aux packages when they
-	# are also not marked as runtime dependencies -- if they
-	# already existed they were not added and not marked which
-	# means we keep their status quo of runtime depedency
-	if [ -f ${STAGEDIR}${PACKAGESDIR}/.Build/${PKGNAME} -a \
-	    ! -f ${STAGEDIR}${PACKAGESDIR}/.Run/${PKGNAME} ]; then
-		echo ">>> Moving auxiliary package ${PKGNAME}" \
-		    >> ${STAGEDIR}/.pkg-msg
-
-		mkdir -p ${STAGEDIR}${PACKAGESDIR}-aux/All
-		mv ${STAGEDIR}/${PKG} ${STAGEDIR}${PACKAGESDIR}-aux/All
-	fi
-done
-
-# remove the hints from the resulting packages set
-rm -rf ${STAGEDIR}${PACKAGESDIR}/.Build ${STAGEDIR}${PACKAGESDIR}/.Run
+bundle_aux ${STAGEDIR} ${SELF}
 
 bundle_packages ${STAGEDIR} ${SELF}

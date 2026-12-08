@@ -41,7 +41,7 @@ fi
 STAGE1=${STAGE1:-"clean-obj update info base kernel xtools distfiles clean-${CLEAN}"}
 
 # Stage 2 centers around ports, packages and QA for partial or full rebuild
-STAGE2=${STAGE2:-"obsolete options ports plugins core audit test clean-obj"}
+STAGE2=${STAGE2:-"obsolete options ports plugins core packages audit test clean-obj"}
 
 # Do not error out on these optional targets
 NOERROR=${NOERROR:-"distfiles obsolete options audit test"}
@@ -113,7 +113,11 @@ mv ${LOGSDIR}/${PRODUCT_VERSION} ${LOGSDIR}/latest
 
 # put an upload log as a watchable log, but only after it was packaged
 LOG="${LOGSDIR}/latest/$(printf %02d $(expr ${STAGENUM} + 1))-upload.log"
-(make upload-log SERVER=${SERVER} REMOTEDIR=${REMOTEDIR} \
-    VERSION=${PRODUCT_VERSION} 2>&1) > ${LOG}
+if (make upload-log SERVER=${SERVER} REMOTEDIR=${REMOTEDIR} \
+    VERSION=${PRODUCT_VERSION} 2>&1) > ${LOG}; then
+	cp ${LOG} ${LOG}.ok
+else
+	cp ${LOG} ${LOG}.err
+fi
 
 cat ${LOGSDIR}/latest/watch.log

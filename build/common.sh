@@ -249,10 +249,10 @@ if [ -n "${*}" ]; then
 fi
 
 case "${SELF}" in
-base|core|kernel|makedist|packages|pkgbase|plugins|ports)
+base|core|kernel|makedist|packages|pkgbase|plugins|ports|review)
 	# explicit support
 	;;
-clean|info|make.conf|print|rename)
+clean|info|make\.conf|print|rename)
 	# implicit support
 	;;
 *)
@@ -518,7 +518,7 @@ git_recipe()
 
 		for MOD in ${GITMOD}; do
 			if [ -f ${RECIPEDIR}/${MOD} ]; then
-				cat  ${RECIPEDIR}/${MOD} >> ${BASEDIR}/mbox
+				cat ${RECIPEDIR}/${MOD} >> ${BASEDIR}/mbox
 			else
 				git -C ${BASEDIR}${GITDIR} format-patch -1 \
 				    --stdout ${MOD} >> ${BASEDIR}/mbox
@@ -527,12 +527,12 @@ git_recipe()
 
 		GIT_COMMITTER_NAME="${PRODUCT_NAME} Tools" \
 		    GIT_COMMITTER_EMAIL="${PRODUCT_EMAIL}" \
-		    git -C ${BASEDIR}${GITDIR} am --no-3way \
-		    --committer-date-is-author-date ${BASEDIR}/mbox
+		    git -C ${BASEDIR}${GITDIR} am --whitespace=nowarn \
+		    --no-3way --committer-date-is-author-date ${BASEDIR}/mbox
 	fi
 
 	REPO_HASH=$(git -C ${BASEDIR}${GITDIR} rev-parse --short=9 HEAD)
-	REPO_TREE=$(git -C ${BASEDIR}${GITDIR} write-tree)
+	REPO_TREE=$(git -C ${BASEDIR}${GITDIR} rev-parse --short=9 'HEAD^{tree}')
 
 	export REPO_HASH REPO_TREE
 
@@ -1132,10 +1132,93 @@ EOF
 	fi
 }
 
+report_packages()
+{
+	local BASEDIR=${1}
+
+	if [ -f ${BASEDIR}/.pkg-msg ]; then
+		echo ">>> WARNING: The build provided additional info."
+		cat ${BASEDIR}/.pkg-msg
+	fi
+
+	if [ -f ${BASEDIR}/.pkg-err ]; then
+		echo ">>> ERROR: The build encountered fatal issues!"
+		cat ${BASEDIR}/.pkg-err
+		exit 1
+	fi
+}
+
+bundle_aux()
+{
+	local BASEDIR=${1}
+	# XXX use this like bundle_packages to handle done markers
+	local SELF=${2}
+	local COUNT=0
+
+	git_version ${PORTSDIR}
+
+	# clean up in case of partial run
+	rm -rf ${BASEDIR}${PACKAGESDIR}-aux
+
+	mkdir -p ${BASEDIR}${PACKAGESDIR}/.Run
+
+	for PKG in $(cd ${BASEDIR}; find .${PACKAGESDIR}/All -type f); do
+		PKGNAME=$(basename ${PKG%-[0-9]*})
+
+		# only treat build dependencies as aux packages when they
+		# are also not marked as runtime dependencies -- if they
+		# already existed they were not added and not marked which
+		# means we keep their status quo of runtime dependency
+		if [ -f ${BASEDIR}${PACKAGESDIR}/.Build/${PKGNAME} -a \
+		    ! -f ${BASEDIR}${PACKAGESDIR}/.Run/${PKGNAME} ]; then
+			mkdir -p ${BASEDIR}${PACKAGESDIR}-aux/All \
+			    ${BASEDIR}${PACKAGESDIR}-aux/.Build
+
+			mv ${BASEDIR}/${PKG} ${BASEDIR}${PACKAGESDIR}-aux/All
+			touch ${BASEDIR}${PACKAGESDIR}-aux/.Build/${PKGNAME}
+			COUNT=$((COUNT + 1))
+		else
+			# package stays but marker could have been implicit
+			touch ${BASEDIR}${PACKAGESDIR}/.Run/${PKGNAME}
+		fi
+	done
+
+	rm -rf ${BASEDIR}${PACKAGESDIR}/.Build
+
+	if [ ! -d ${BASEDIR}${PACKAGESDIR}-aux ]; then
+		return
+	fi
+
+	echo ">>> Bundling auxiliary packages: ${COUNT}" >> ${BASEDIR}/.pkg-msg
+
+	SIGNARGS=
+
+	if [ -n "$(${PRODUCT_SIGNCHK})" ]; then
+		SIGNARGS="signing_command: ${PRODUCT_SIGNCMD}"
+	fi
+
+	# generate index files (XXX ideally from a chroot)
+	pkg repo ${BASEDIR}${PACKAGESDIR}-aux/ ${SIGNARGS}
+
+	echo ${SRCABI} > ${BASEDIR}${PACKAGESDIR}-aux/.abi_hint
+
+	PACKAGEVER="${PRODUCT_VERSION}-${PRODUCT_ARCH}"
+	AUXSET="${SETSDIR}/aux-${PACKAGEVER}.tar"
+
+	sh ./clean.sh aux
+
+	echo -n ">>> Creating aux package set for ${PACKAGEVER}... "
+	tar -C ${BASEDIR}${PACKAGESDIR}-aux -cf ${AUXSET} .
+	echo "done"
+
+	generate_signature ${AUXSET}
+}
+
 bundle_packages()
 {
-	BASEDIR=${1}
-	SELF=${2}
+	local BASEDIR=${1}
+	local SELF=${2}
+	local COUNT=0
 
 	shift || true
 	shift || true
@@ -1171,10 +1254,12 @@ bundle_packages()
 	# push packages to home location
 	cp ${BASEDIR}${PACKAGESDIR}/All/* ${BASEDIR}${PACKAGESDIR}-new/All
 
-	for DIR in ${BASEDIR}${PACKAGESDIR}/.Build \
-	    ${BASEDIR}${PACKAGESDIR}/.Run; do
-		[ -d ${DIR} ] && cp -R ${DIR} ${BASEDIR}${PACKAGESDIR}-new/
-	done
+	mkdir -p ${BASEDIR}${PACKAGESDIR}/.Run
+	cp -R ${BASEDIR}${PACKAGESDIR}/.Run ${BASEDIR}${PACKAGESDIR}-new/
+
+	if [ -d ${BASEDIR}${PACKAGESDIR}/.Build ]; then
+		cp -R ${BASEDIR}${PACKAGESDIR}/.Build ${BASEDIR}${PACKAGESDIR}-new/
+	fi
 
 	SIGNARGS=
 
@@ -1189,10 +1274,11 @@ bundle_packages()
 		    | grep ^Name | awk '{ print $3; }')
 		LATESTDIR=${BASEDIR}${PACKAGESDIR}-new/Latest
 		ln -sfn ../${PKGFILE} ${LATESTDIR}/${PKGINFO}.pkg
-		generate_signature \
-		    ${BASEDIR}${PACKAGESDIR}-new/Latest/${PKGINFO}.pkg \
-		    mute
+		generate_signature ${BASEDIR}${PACKAGESDIR}-new/Latest/${PKGINFO}.pkg mute
+		COUNT=$((COUNT + 1))
 	done
+
+	echo ">>> Bundling standard packages: ${COUNT}" >> ${BASEDIR}/.pkg-msg
 
 	# generate index files (XXX ideally from a chroot)
 	pkg repo ${BASEDIR}${PACKAGESDIR}-new/ ${SIGNARGS}
@@ -1201,24 +1287,8 @@ bundle_packages()
 
 	PACKAGEVER="${PRODUCT_VERSION}-${PRODUCT_ARCH}"
 	PACKAGESET="${SETSDIR}/packages-${PACKAGEVER}.tar"
-	AUXSET="${SETSDIR}/aux-${PACKAGEVER}.tar"
 
-	if [ -d ${BASEDIR}${PACKAGESDIR}-aux ]; then
-		sh ./clean.sh aux
-
-		# generate index files (XXX ideally from a chroot)
-		pkg repo ${BASEDIR}${PACKAGESDIR}-aux/ ${SIGNARGS}
-
-		echo ${SRCABI} > ${BASEDIR}${PACKAGESDIR}-aux/.abi_hint
-
-		echo -n ">>> Creating aux package set for ${PACKAGEVER}... "
-		tar -C ${BASEDIR}${PACKAGESDIR}-aux -cf ${AUXSET} .
-		echo "done"
-
-		generate_signature ${AUXSET}
-	fi
-
-	sh ./clean.sh ports
+	sh ./clean.sh packages
 
 	echo -n ">>> Creating package mirror set for ${PACKAGEVER}... "
 	tar -C ${BASEDIR}${PACKAGESDIR}-new -cf ${PACKAGESET} .
@@ -1228,16 +1298,7 @@ bundle_packages()
 
 	(cd ${SETSDIR}; ls -lah packages-${PACKAGEVER}.*)
 
-	if [ -f ${BASEDIR}/.pkg-msg ]; then
-		echo ">>> WARNING: The build provided additional info."
-		cat ${BASEDIR}/.pkg-msg
-	fi
-
-	if [ -f ${BASEDIR}/.pkg-err ]; then
-		echo ">>> ERROR: The build encountered fatal issues!"
-		cat ${BASEDIR}/.pkg-err
-		exit 1
-	fi
+	report_packages ${BASEDIR}
 }
 
 setup_packages()

@@ -119,6 +119,7 @@ fi
 if extract_packages ${STAGEDIR}; then
 	AUXSET=$(find_set aux)
 	if [ -f "${AUXSET}" ]; then
+		# XXX reuse .Build markers from the aux set when present
 		mkdir -p ${STAGEDIR}${PACKAGESDIR}/Aux ${STAGEDIR}${PACKAGESDIR}/.Build
 		tar -C ${STAGEDIR}${PACKAGESDIR}/Aux -xpf ${AUXSET} ./All
 		for FILE in $(find ${STAGEDIR}${PACKAGESDIR}/Aux/All -name "*.pkg"); do
@@ -266,16 +267,15 @@ UNAME_r=\$(freebsd-version)
 		OLD=\$(find ${PACKAGESDIR}/All -name "\${PKGNAME}-[0-9]*.pkg")
 		if [ -n "\${OLD}" ]; then
 			if [ ! -f "${PACKAGESDIR}/All/\${PKGID}.pkg" ]; then
-				echo ">>> Package inconsistency! old: \$(basename \${OLD%.pkg}) new: \${PKGID}"
-				echo ">>> Remove package '\${PKGNAME}' and rerun the build or fix current branch."
-				exit 11
+				echo ">>> Package inconsistency! old: \$(basename \${OLD%.pkg}) new: \${PKGID}" >> /.pkg-msg
+				if [ -n "${RECIPE}" ]; then
+					echo ">>> Remove package '\${PKGNAME}' and rerun the build or fix current branch." >> /.pkg-err
+					exit 11
+				fi
 			fi
-
-			# already found
-			continue
+		else
+			cp ${PACKAGESDIR}-cache/All/\${PKGID}.pkg ${PACKAGESDIR}/All
 		fi
-
-		cp ${PACKAGESDIR}-cache/All/\${PKGID}.pkg ${PACKAGESDIR}/All
 
 		if echo "\${BUILDDEPS}" | grep -Fxq "\${PKGID}"; then
 			touch ${PACKAGESDIR}/.Build/\${PKGNAME}
@@ -291,10 +291,9 @@ EOF
 # unblock SIGINT
 trap - 2
 
-# XXX maybe rather use .pkg-err inspection
 if [ "${RET}" = "11" ]; then
-	# stop bundling on this particular edge case
-	exit 1
+	# stop before bundling on this particular edge case
+	report_packages ${STAGEDIR}
 fi
 
 bundle_packages ${STAGEDIR} ${SELF} ${DEPS}
